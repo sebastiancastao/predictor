@@ -1,26 +1,42 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #f7f0e5;
+  --foreground: #112218;
+  --surface: #fffdf7;
+  --surface-border: #d8cfbf;
+  --accent: #0f766e;
+  --accent-strong: #0a4f4a;
+  --warning: #c2410c;
+  --muted: #5a7467;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-space-grotesk);
+  --font-mono: var(--font-ibm-plex-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+  box-sizing: border-box;
 }
 
 body {
+  margin: 0;
+  min-height: 100vh;
   background: var(--background);
+  background-image:
+    radial-gradient(circle at 12% 12%, #fff8e9 0%, rgba(255, 248, 233, 0) 46%),
+    radial-gradient(circle at 88% 0%, #d8efe7 0%, rgba(216, 239, 231, 0) 42%),
+    linear-gradient(165deg, #f7f0e5 0%, #efe6d6 100%);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-space-grotesk), "Segoe UI", sans-serif;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
 }
