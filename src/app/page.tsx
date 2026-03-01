@@ -1,11 +1,11 @@
 "use client";
 
-import { type MouseEvent, type PointerEvent, useMemo, useRef, useState } from "react";
+import { type MouseEvent, type PointerEvent, useEffect, useMemo, useRef, useState } from "react";
 
 const CANVAS_WIDTH = 1180;
 const CANVAS_HEIGHT = 760;
 const NODE_RADIUS = 28;
-const MAX_LOOP_DEPTH = 6;
+const MAX_LOOP_DEPTH = 12;
 
 type DrawMode = "factor" | "relationship";
 type RelationshipPolarity = 1 | -1;
@@ -23,6 +23,10 @@ type RelationshipEdge = {
   to: string;
   label: string;
   polarity: RelationshipPolarity;
+  /** Empirical strength 0–1 returned by the AI (undefined for manually drawn edges) */
+  weight?: number;
+  /** Data citation returned by the AI */
+  evidence?: string;
 };
 
 type LoopInsight = {
@@ -32,6 +36,117 @@ type LoopInsight = {
   polarity: RelationshipPolarity;
   kind: "Reinforcement" | "Equilibrium";
 };
+
+// ── Simulation ────────────────────────────────────────────────────────────────
+
+const PALETTE = [
+  "#0f766e", "#c2410c", "#7c3aed", "#b45309", "#0369a1",
+  "#be185d", "#15803d", "#dc2626", "#9333ea", "#ca8a04",
+];
+
+type SimResult = { nodeId: string; label: string; color: string; values: number[] };
+
+// ── Game Theory ───────────────────────────────────────────────────────────────
+
+type GamePlayer = {
+  id: string;
+  name: string;
+  factorLabels: string[];
+  objective: string;
+  strategies: string[];
+  dominantStrategy?: string;
+};
+
+type StrategicInteraction = {
+  id: string;
+  playerNames: string[];
+  gameType: string;
+  description: string;
+  nashEquilibrium: string;
+  isPareto: boolean;
+};
+
+type SystemEquilibrium = {
+  id: string;
+  name: string;
+  description: string;
+  likelihood: number;
+  trend: "stable" | "unstable" | "metastable";
+  affectedFactors: string[];
+};
+
+type GameTheoryResult = {
+  gameClass: string;
+  players: GamePlayer[];
+  interactions: StrategicInteraction[];
+  equilibria: SystemEquilibrium[];
+  prediction: string;
+};
+
+// ── Chat ──────────────────────────────────────────────────────────────────────
+
+type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+function gaussianNoise(): number {
+  const u = Math.max(Math.random(), 1e-10);
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random());
+}
+
+/**
+ * Euler-Maruyama stochastic integration of the causal graph.
+ * dX_i = (-decay·X_i + Σ_j polarity_ij·strength·X_j) dt + σ√dt ε_i
+ */
+function runSimulation(
+  nodes: FactorNode[],
+  edges: RelationshipEdge[],
+  steps: number,
+  noiseScale: number,
+): SimResult[] {
+  const DT = 0.1;
+  const STRENGTH = 0.15;
+  const DECAY = 0.08;
+
+  const state: Record<string, number> = {};
+  for (const node of nodes) state[node.id] = 0.5 + Math.random() * 1.0;
+
+  const history: Record<string, number[]> = {};
+  for (const id of Object.keys(state)) history[id] = [state[id]];
+
+  const incoming: Record<string, { from: string; polarity: number; weight: number }[]> = {};
+  for (const node of nodes) incoming[node.id] = [];
+  for (const edge of edges)
+    incoming[edge.to]?.push({ from: edge.from, polarity: edge.polarity, weight: edge.weight ?? 0.7 });
+
+  for (let t = 0; t < steps; t++) {
+    const next: Record<string, number> = {};
+    for (const id of Object.keys(state)) {
+      const drive = (incoming[id] ?? []).reduce(
+        (sum, inf) => sum + inf.polarity * STRENGTH * inf.weight * state[inf.from],
+        0,
+      );
+      next[id] =
+        state[id] +
+        DT * (-DECAY * state[id] + drive) +
+        noiseScale * Math.sqrt(DT) * gaussianNoise();
+    }
+    for (const id of Object.keys(state)) {
+      state[id] = next[id];
+      history[id].push(state[id]);
+    }
+  }
+
+  return nodes.map((node, i) => ({
+    nodeId: node.id,
+    label: node.label,
+    color: PALETTE[i % PALETTE.length],
+    values: history[node.id] ?? [0],
+  }));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 const initialNodes: FactorNode[] = [
   { id: "N1", label: "Demand", x: 220, y: 280 },
@@ -135,9 +250,24 @@ export default function Home() {
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
 
   const [aiPrompt, setAiPrompt] = useState("");
+  const [aiContext, setAiContext] = useState("");
   const [aiMode, setAiMode] = useState<"replace" | "add">("replace");
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+
+  const [simResults, setSimResults] = useState<SimResult[]>([]);
+  const [simNoise, setSimNoise] = useState(0.05);
+  const [simSteps, setSimSteps] = useState(500);
+
+  const [gameTheory, setGameTheory] = useState<GameTheoryResult | null>(null);
+  const [gameTheoryLoading, setGameTheoryLoading] = useState(false);
+  const [gameTheoryError, setGameTheoryError] = useState<string | null>(null);
+
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragMovedRef = useRef(false);
@@ -171,6 +301,33 @@ export default function Home() {
 
     return lanes;
   }, [edges]);
+
+  const simChart = useMemo(() => {
+    if (simResults.length === 0) return null;
+    const allVals = simResults.flatMap((r) => r.values);
+    const rawMin = Math.min(...allVals);
+    const rawMax = Math.max(...allVals);
+    const pad = Math.max((rawMax - rawMin) * 0.08, 0.2);
+    const yLo = rawMin - pad;
+    const yHi = rawMax + pad;
+    const yRange = Math.max(yHi - yLo, 0.001);
+    const stepCount = simResults[0].values.length;
+    const VW = 1000, VH = 200, ML = 60, MR = 16, MT = 10, MB = 26;
+    const IW = VW - ML - MR;
+    const IH = VH - MT - MB;
+    const xOf = (t: number) => ML + (t / Math.max(stepCount - 1, 1)) * IW;
+    const yOf = (v: number) => MT + (1 - (v - yLo) / yRange) * IH;
+    const ranking = [...simResults]
+      .map((r) => {
+        const last = r.values.at(-1)!;
+        const pivot = r.values[Math.floor(r.values.length * 0.75)]!;
+        const trend: "growing" | "decaying" | "stable" =
+          last > pivot * 1.06 ? "growing" : last < pivot * 0.94 ? "decaying" : "stable";
+        return { ...r, finalVal: last, trend };
+      })
+      .sort((a, b) => b.finalVal - a.finalVal);
+    return { yLo, yHi, yRange, stepCount, VW, VH, ML, MR, MT, MB, IW, IH, xOf, yOf, ranking };
+  }, [simResults]);
 
   const reinforcementCount = loops.filter((loop) => loop.kind === "Reinforcement").length;
   const equilibriumCount = loops.length - reinforcementCount;
@@ -324,6 +481,15 @@ export default function Home() {
     setEdges((current) => current.filter((edge) => edge.id !== edgeId));
   };
 
+  const updateEdge = (
+    edgeId: string,
+    patch: Partial<Pick<RelationshipEdge, "label" | "polarity">>,
+  ) => {
+    setEdges((current) =>
+      current.map((edge) => (edge.id === edgeId ? { ...edge, ...patch } : edge)),
+    );
+  };
+
   const clearBoard = () => {
     setNodes([]);
     setEdges([]);
@@ -331,6 +497,53 @@ export default function Home() {
     setDraggingNodeId(null);
     nextNodeNumber.current = 1;
     nextEdgeNumber.current = 1;
+    setSimResults([]);
+    setGameTheory(null);
+    setGameTheoryError(null);
+  };
+
+  const fetchGameTheory = async (
+    currentNodes: FactorNode[],
+    currentEdges: RelationshipEdge[],
+    simRes: SimResult[],
+  ) => {
+    if (currentNodes.length < 2) return;
+    setGameTheoryLoading(true);
+    setGameTheoryError(null);
+
+    const simulationTrends = simRes.map((r) => {
+      const last = r.values.at(-1) ?? 0;
+      const pivot = r.values[Math.floor(r.values.length * 0.75)] ?? 0;
+      const trend: "growing" | "stable" | "decaying" =
+        last > pivot * 1.06 ? "growing" : last < pivot * 0.94 ? "decaying" : "stable";
+      return { factor: r.label, trend, finalValue: last };
+    });
+
+    try {
+      const response = await fetch("/api/gametheory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          factors: currentNodes.map((n) => n.label),
+          relationships: currentEdges.map((e) => ({
+            from: currentNodes.find((n) => n.id === e.from)?.label ?? e.from,
+            to: currentNodes.find((n) => n.id === e.to)?.label ?? e.to,
+            label: e.label,
+            polarity: e.polarity,
+            weight: e.weight,
+          })),
+          simulationTrends,
+          context: aiContext.trim() || undefined,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Game theory analysis failed");
+      setGameTheory(data as GameTheoryResult);
+    } catch (err) {
+      setGameTheoryError(err instanceof Error ? err.message : "Game theory analysis failed.");
+    } finally {
+      setGameTheoryLoading(false);
+    }
   };
 
   const handleAiGenerate = async () => {
@@ -346,7 +559,11 @@ export default function Home() {
       const response = await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: aiPrompt, existingFactors: existingLabels }),
+        body: JSON.stringify({
+          question: aiPrompt,
+          context: aiContext.trim() || undefined,
+          existingFactors: existingLabels,
+        }),
       });
 
       const data = await response.json();
@@ -357,7 +574,14 @@ export default function Home() {
 
       const { factors, relationships } = data as {
         factors: { label: string }[];
-        relationships: { from: string; to: string; label: string; polarity: number }[];
+        relationships: {
+          from: string;
+          to: string;
+          label: string;
+          polarity: number;
+          weight?: number;
+          evidence?: string;
+        }[];
       };
 
       if (!Array.isArray(factors) || !Array.isArray(relationships)) {
@@ -399,15 +623,22 @@ export default function Home() {
               to: labelToId.get(rel.to)!,
               label: rel.label,
               polarity: (rel.polarity === -1 ? -1 : 1) as RelationshipPolarity,
+              weight: typeof rel.weight === "number" ? Math.min(1, Math.max(0, rel.weight)) : undefined,
+              evidence: rel.evidence ?? undefined,
             };
             edgeCounter++;
             return edge;
           });
 
-        setNodes((current) => [...current, ...addedNodes]);
-        setEdges((current) => [...current, ...addedEdges]);
+        const mergedNodes = [...nodes, ...addedNodes];
+        const mergedEdges = [...edges, ...addedEdges];
+        setNodes(mergedNodes);
+        setEdges(mergedEdges);
         nextNodeNumber.current = nodeCounter;
         nextEdgeNumber.current = edgeCounter;
+        const simResAdd = runSimulation(mergedNodes, mergedEdges, simSteps, simNoise);
+        setSimResults(simResAdd);
+        void fetchGameTheory(mergedNodes, mergedEdges, simResAdd);
       } else {
         // Replace mode: clear and lay out everything fresh in a circle
         const radius = Math.min(CANVAS_WIDTH, CANVAS_HEIGHT) * 0.32;
@@ -432,6 +663,8 @@ export default function Home() {
             to: labelToId.get(rel.to)!,
             label: rel.label,
             polarity: (rel.polarity === -1 ? -1 : 1) as RelationshipPolarity,
+            weight: typeof rel.weight === "number" ? Math.min(1, Math.max(0, rel.weight)) : undefined,
+            evidence: rel.evidence ?? undefined,
           }));
 
         setNodes(freshNodes);
@@ -440,6 +673,9 @@ export default function Home() {
         setDraggingNodeId(null);
         nextNodeNumber.current = freshNodes.length + 1;
         nextEdgeNumber.current = freshEdges.length + 1;
+        const simResReplace = runSimulation(freshNodes, freshEdges, simSteps, simNoise);
+        setSimResults(simResReplace);
+        void fetchGameTheory(freshNodes, freshEdges, simResReplace);
       }
 
       setMode("factor");
@@ -447,6 +683,81 @@ export default function Home() {
       setAiError(error instanceof Error ? error.message : "Something went wrong.");
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [chatMessages]);
+
+  const sendChatMessage = async () => {
+    const text = chatInput.trim();
+    if (!text || chatLoading) return;
+
+    const userMsg: ChatMessage = { role: "user", content: text };
+    const newHistory: ChatMessage[] = [...chatMessages, userMsg];
+    setChatMessages(newHistory);
+    setChatInput("");
+    setChatLoading(true);
+    setChatError(null);
+
+    const simulationTrends = simResults.map((r) => {
+      const last = r.values.at(-1) ?? 0;
+      const pivot = r.values[Math.floor(r.values.length * 0.75)] ?? 0;
+      const trend: "growing" | "stable" | "decaying" =
+        last > pivot * 1.06 ? "growing" : last < pivot * 0.94 ? "decaying" : "stable";
+      return { factor: r.label, trend, finalValue: last };
+    });
+
+    const loopPayload = loops.map((l) => ({
+      kind: l.kind,
+      path: l.nodeIds.map((id) => nodesById.get(id)?.label ?? id).join(" → "),
+    }));
+
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: newHistory,
+          factors: nodes.map((n) => n.label),
+          relationships: edges.map((e) => ({
+            from: nodesById.get(e.from)?.label ?? e.from,
+            to: nodesById.get(e.to)?.label ?? e.to,
+            label: e.label,
+            polarity: e.polarity,
+            weight: e.weight,
+            evidence: e.evidence,
+          })),
+          simulationTrends,
+          loops: loopPayload,
+          gameTheory: gameTheory ?? null,
+          context: aiContext.trim() || undefined,
+        }),
+      });
+
+      if (!response.ok || !response.body) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error((errData as { error?: string }).error ?? "Chat request failed");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let accumulated = "";
+
+      setChatMessages([...newHistory, { role: "assistant", content: "" }]);
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        accumulated += decoder.decode(value, { stream: true });
+        setChatMessages([...newHistory, { role: "assistant", content: accumulated }]);
+      }
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Chat failed.");
+      setChatMessages(newHistory);
+    } finally {
+      setChatLoading(false);
     }
   };
 
@@ -526,6 +837,19 @@ export default function Home() {
                 Add to Diagram
               </button>
             </div>
+          </div>
+          <div className="mb-2">
+            <textarea
+              rows={2}
+              value={aiContext}
+              onChange={(e) => setAiContext(e.target.value)}
+              disabled={aiLoading}
+              placeholder="Environment context (optional) — e.g. 'Post-2008 financial crisis in a developing economy with weak regulatory institutions' or '1970s oil-shock era, OPEC cartel dominant, Bretton Woods recently collapsed'"
+              className="w-full resize-none rounded-xl border border-[#d4cab9] bg-[#fffef8] px-4 py-2.5 text-xs text-[#4a5e54] outline-none transition placeholder:text-[#a0aa9e] focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/20 disabled:opacity-60"
+            />
+            <p className="mt-1 px-1 font-mono text-[9px] uppercase tracking-[0.18em] text-[#a0aa9e]">
+              Historical · Political · Technological · Social — ground the system in a real environment
+            </p>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
             <input
@@ -779,10 +1103,10 @@ export default function Home() {
                       <path
                         d={path}
                         stroke={stroke}
-                        strokeWidth={2.6}
+                        strokeWidth={1.3 + (edge.weight ?? 0.7) * 2.0}
                         fill="none"
                         markerEnd={markerEnd}
-                        opacity={0.93}
+                        opacity={0.4 + (edge.weight ?? 0.7) * 0.58}
                       />
                       <text
                         x={labelX}
@@ -899,13 +1223,6 @@ export default function Home() {
                       >
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-xs text-[#6b756f]">{edge.id}</span>
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                              badgeClassByPolarity[edge.polarity]
-                            }`}
-                          >
-                            {edge.polarity === 1 ? "Positive" : "Negative"}
-                          </span>
                           <button
                             type="button"
                             onClick={() => removeEdge(edge.id)}
@@ -914,12 +1231,63 @@ export default function Home() {
                             Remove
                           </button>
                         </div>
-                        <p className="mt-2 text-sm text-[#1b3023]">
+                        <p className="mt-1.5 text-sm text-[#1b3023]">
                           {fromName}
-                          {" -> "}
+                          {" → "}
                           {toName}
                         </p>
-                        <p className="mt-1 text-xs text-[#61776c]">{edge.label}</p>
+                        <div className="mt-2 inline-flex rounded-full border border-[#d8d0c4] bg-[#f5f1ea] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => updateEdge(edge.id, { polarity: 1 })}
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium transition ${
+                              edge.polarity === 1
+                                ? "bg-[#0f766e] text-white"
+                                : "text-[#205955] hover:bg-white/60"
+                            }`}
+                          >
+                            Positive
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateEdge(edge.id, { polarity: -1 })}
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium transition ${
+                              edge.polarity === -1
+                                ? "bg-[#c2410c] text-white"
+                                : "text-[#8f330c] hover:bg-white/60"
+                            }`}
+                          >
+                            Negative
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={edge.label}
+                          onChange={(event) => updateEdge(edge.id, { label: event.target.value })}
+                          className="mt-2 w-full rounded-xl border border-[#d8cfbf] bg-white px-3 py-1.5 text-xs text-[#203528] outline-none transition focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/20"
+                        />
+                        {edge.weight !== undefined && (
+                          <div className="mt-2 flex items-center gap-2">
+                            <span className="font-mono text-[10px] text-[#9aaba4]">Confidence</span>
+                            <div
+                              className="flex-1 overflow-hidden rounded-full bg-[#e8dfd0]"
+                              style={{ height: "5px" }}
+                            >
+                              <div
+                                className="h-full rounded-full bg-[#0f766e] transition-all"
+                                style={{ width: `${Math.round(edge.weight * 100)}%` }}
+                              />
+                            </div>
+                            <span className="font-mono text-[10px] text-[#5e7268]">
+                              {Math.round(edge.weight * 100)}%
+                            </span>
+                          </div>
+                        )}
+                        {edge.evidence && (
+                          <p className="mt-1 text-[11px] italic leading-snug text-[#7a8a84]">
+                            {edge.evidence}
+                          </p>
+                        )}
                       </div>
                     );
                   })
@@ -968,6 +1336,515 @@ export default function Home() {
               </div>
             </section>
           </aside>
+        </section>
+
+        {/* ── Stochastic Simulation ─────────────────────────────────────── */}
+        <section className="rounded-3xl border border-[var(--surface-border)] bg-[var(--surface)] p-4 shadow-[0_10px_26px_rgba(53,74,67,0.07)] sm:p-6">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-semibold text-[#183324]">Stochastic Simulation</h2>
+              <p className="mt-1 text-sm text-[#5a7065]">
+                Euler-Maruyama integration of the causal structure over time. Reveals which factors
+                grow, stabilise, or decay — and which behaviours will prevail.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[11px] uppercase tracking-[0.15em] text-[#6b756f]">
+                  Noise
+                </span>
+                <div className="inline-flex rounded-full border border-[#c2d9d4] bg-[#ebf5f3] p-0.5">
+                  {(
+                    [
+                      ["Low", 0.01],
+                      ["Med", 0.05],
+                      ["High", 0.14],
+                    ] as [string, number][]
+                  ).map(([label, val]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => setSimNoise(val)}
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                        simNoise === val
+                          ? "bg-[#0f766e] text-white shadow"
+                          : "text-[#1a4f4b] hover:bg-white/70"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[11px] uppercase tracking-[0.15em] text-[#6b756f]">
+                  Steps
+                </span>
+                <div className="inline-flex rounded-full border border-[#c2d9d4] bg-[#ebf5f3] p-0.5">
+                  {(
+                    [
+                      ["100", 100],
+                      ["250", 250],
+                      ["500", 500],
+                      ["1k", 1000],
+                    ] as [string, number][]
+                  ).map(([label, val]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => setSimSteps(val)}
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                        simSteps === val
+                          ? "bg-[#0f766e] text-white shadow"
+                          : "text-[#1a4f4b] hover:bg-white/70"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSimResults(runSimulation(nodes, edges, simSteps, simNoise))}
+                disabled={nodes.length === 0}
+                className="rounded-xl border border-[#c2d9d4] bg-[#ebf5f3] px-4 py-2 text-sm font-medium text-[#0c4d47] transition hover:bg-[#d6eeeb] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Re-run
+              </button>
+            </div>
+          </div>
+
+          {simChart === null ? (
+            <p className="rounded-xl border border-dashed border-[#d8cebe] bg-[#f9f5ec] px-4 py-8 text-center text-sm text-[#61776c]">
+              Generate a diagram and the simulation runs automatically — or click Re-run to
+              re-simulate the current board.
+            </p>
+          ) : (
+            <div>
+              <div className="overflow-hidden rounded-2xl border border-[#e2d8c6] bg-[#fffdf8]">
+                <svg
+                  viewBox={`0 0 ${simChart.VW} ${simChart.VH}`}
+                  className="block h-auto w-full"
+                >
+                  {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                    const gy = simChart.MT + frac * simChart.IH;
+                    const val = simChart.yHi - frac * simChart.yRange;
+                    return (
+                      <g key={frac}>
+                        <line
+                          x1={simChart.ML}
+                          y1={gy}
+                          x2={simChart.ML + simChart.IW}
+                          y2={gy}
+                          stroke="#e8dfd0"
+                          strokeWidth={0.7}
+                        />
+                        <text
+                          x={simChart.ML - 5}
+                          y={gy}
+                          textAnchor="end"
+                          dominantBaseline="middle"
+                          fontSize={9}
+                          fill="#9aaba4"
+                        >
+                          {val.toFixed(2)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  <line
+                    x1={simChart.ML}
+                    y1={simChart.MT + simChart.IH}
+                    x2={simChart.ML + simChart.IW}
+                    y2={simChart.MT + simChart.IH}
+                    stroke="#d4c9b6"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={simChart.ML}
+                    y={simChart.VH - 5}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fill="#9aaba4"
+                  >
+                    0
+                  </text>
+                  <text
+                    x={simChart.ML + simChart.IW / 2}
+                    y={simChart.VH - 5}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fill="#9aaba4"
+                  >
+                    t = {Math.floor(simChart.stepCount / 2)}
+                  </text>
+                  <text
+                    x={simChart.ML + simChart.IW}
+                    y={simChart.VH - 5}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fill="#9aaba4"
+                  >
+                    t = {simChart.stepCount - 1}
+                  </text>
+                  {simResults.map((result) => (
+                    <polyline
+                      key={result.nodeId}
+                      points={result.values
+                        .map((v, t) => `${simChart.xOf(t)},${simChart.yOf(v)}`)
+                        .join(" ")}
+                      fill="none"
+                      stroke={result.color}
+                      strokeWidth={1.8}
+                      strokeLinejoin="round"
+                      opacity={0.9}
+                    />
+                  ))}
+                </svg>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-6">
+                <div className="flex-1">
+                  <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-[#7a8a84]">
+                    Factor Trajectories
+                  </p>
+                  <div className="flex flex-wrap gap-x-5 gap-y-1.5">
+                    {simResults.map((result) => (
+                      <div key={result.nodeId} className="flex items-center gap-1.5">
+                        <div
+                          className="h-2.5 w-5 flex-shrink-0 rounded-full"
+                          style={{ backgroundColor: result.color }}
+                        />
+                        <span className="text-xs text-[#1b3023]">{result.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="min-w-[240px]">
+                  <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-[#7a8a84]">
+                    Prevailing Behaviours
+                  </p>
+                  <div className="space-y-1.5">
+                    {simChart.ranking.map((r, i) => (
+                      <div key={r.nodeId} className="flex items-center gap-2">
+                        <span className="w-3 font-mono text-[10px] text-[#9aaba4]">{i + 1}.</span>
+                        <div
+                          className="h-2 w-2 flex-shrink-0 rounded-full"
+                          style={{ backgroundColor: r.color }}
+                        />
+                        <span className="flex-1 truncate text-xs font-medium text-[#1b3023]">
+                          {r.label}
+                        </span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                            r.trend === "growing"
+                              ? "bg-[#d3ece8] text-[#0a4f4a]"
+                              : r.trend === "decaying"
+                                ? "bg-[#fae4d9] text-[#8a2f08]"
+                                : "bg-[#f0ece3] text-[#5e6b65]"
+                          }`}
+                        >
+                          {r.trend}
+                        </span>
+                        <span className="w-14 text-right font-mono text-[10px] text-[#5e7268]">
+                          {r.finalVal.toFixed(3)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* ── Game Theory Analysis ──────────────────────────────────────── */}
+        <section className="rounded-3xl border border-[var(--surface-border)] bg-[var(--surface)] p-4 shadow-[0_10px_26px_rgba(53,74,67,0.07)] sm:p-6">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-semibold text-[#183324]">Game Theory Analysis</h2>
+              <p className="mt-1 text-sm text-[#5a7065]">
+                Strategic actors, interactions, equilibria, and a behavioral prediction grounded in
+                the system structure and simulation trends.
+              </p>
+            </div>
+            {gameTheoryLoading && (
+              <div className="flex items-center gap-2 text-sm text-[#5a7065]">
+                <svg
+                  className="h-4 w-4 animate-spin"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                >
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+                </svg>
+                Analysing…
+              </div>
+            )}
+          </div>
+
+          {gameTheoryError && (
+            <p className="mb-3 rounded-xl border border-[#f5c6b0] bg-[#fef0ea] px-3 py-2 text-sm text-[#9b3210]">
+              {gameTheoryError}
+            </p>
+          )}
+
+          {gameTheory === null && !gameTheoryLoading ? (
+            <p className="rounded-xl border border-dashed border-[#d8cebe] bg-[#f9f5ec] px-4 py-8 text-center text-sm text-[#61776c]">
+              Generate a diagram and the game theory analysis runs automatically.
+            </p>
+          ) : (
+            gameTheory !== null && (
+              <div className="space-y-6">
+                {/* Game Classification */}
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="font-mono text-[11px] uppercase tracking-[0.18em] text-[#7a8a84]">
+                    Game Class
+                  </span>
+                  <span className="rounded-full border border-[#bdd9d5] bg-[#e8f6f4] px-3 py-1 text-sm font-medium text-[#0c4d47]">
+                    {gameTheory.gameClass}
+                  </span>
+                </div>
+
+                {/* Players */}
+                <div>
+                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-[#7a8a84]">
+                    Players
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {gameTheory.players.map((player) => (
+                      <div
+                        key={player.id}
+                        className="rounded-2xl border border-[#e1d8c8] bg-[#fffaf2] p-3"
+                      >
+                        <div className="mb-1.5 flex items-center gap-2">
+                          <span className="font-mono text-xs text-[#9aaba4]">{player.id}</span>
+                          <span className="text-sm font-semibold text-[#183324]">{player.name}</span>
+                        </div>
+                        <p className="mb-2 text-xs text-[#5a7065]">{player.objective}</p>
+                        <div className="mb-2 flex flex-wrap gap-1">
+                          {player.factorLabels.map((f) => (
+                            <span
+                              key={f}
+                              className="rounded-full bg-[#e8dfd0] px-2 py-0.5 text-[10px] text-[#5e6b65]"
+                            >
+                              {f}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="space-y-1">
+                          {player.strategies.map((s) => (
+                            <div key={s} className="flex items-center gap-1.5">
+                              <div
+                                className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${
+                                  player.dominantStrategy === s ? "bg-[#0f766e]" : "bg-[#c4bfb6]"
+                                }`}
+                              />
+                              <span
+                                className={`flex-1 text-[11px] ${
+                                  player.dominantStrategy === s
+                                    ? "font-medium text-[#0a4f4a]"
+                                    : "text-[#61776c]"
+                                }`}
+                              >
+                                {s}
+                              </span>
+                              {player.dominantStrategy === s && (
+                                <span className="rounded-full bg-[#d3ece8] px-1.5 py-0.5 text-[9px] font-medium text-[#0a4f4a]">
+                                  dominant
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Strategic Interactions */}
+                <div>
+                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-[#7a8a84]">
+                    Strategic Interactions
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {gameTheory.interactions.map((interaction) => (
+                      <div
+                        key={interaction.id}
+                        className="rounded-2xl border border-[#e1d8c8] bg-[#fffaf2] p-3"
+                      >
+                        <div className="mb-2 flex flex-wrap items-center gap-2">
+                          <span className="rounded-full border border-[#bdd9d5] bg-[#e8f6f4] px-2 py-0.5 text-xs font-medium text-[#0c4d47]">
+                            {interaction.gameType}
+                          </span>
+                          {interaction.isPareto && (
+                            <span className="rounded-full border border-[#d6ccbd] bg-[#f5f0e6] px-2 py-0.5 text-xs font-medium text-[#5e4a1a]">
+                              Pareto Optimal
+                            </span>
+                          )}
+                        </div>
+                        <p className="mb-1 text-xs font-medium text-[#1b3023]">
+                          {interaction.playerNames.join(" · ")}
+                        </p>
+                        <p className="mb-2 text-xs text-[#5a7065]">{interaction.description}</p>
+                        <p className="text-[11px] text-[#1b3023]">
+                          <span className="font-mono text-[#9aaba4]">Nash eq: </span>
+                          {interaction.nashEquilibrium}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* System Equilibria */}
+                <div>
+                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-[#7a8a84]">
+                    System Equilibria
+                  </p>
+                  <div className="space-y-2">
+                    {gameTheory.equilibria.map((eq) => (
+                      <div
+                        key={eq.id}
+                        className="rounded-2xl border border-[#e1d8c8] bg-[#fffaf2] p-3"
+                      >
+                        <div className="mb-1.5 flex items-center gap-2">
+                          <span className="text-sm font-semibold text-[#183324]">{eq.name}</span>
+                          <span
+                            className={`ml-auto rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              eq.trend === "stable"
+                                ? "bg-[#d3ece8] text-[#0a4f4a]"
+                                : eq.trend === "unstable"
+                                  ? "bg-[#fae4d9] text-[#8a2f08]"
+                                  : "bg-[#f0ece3] text-[#5e6b65]"
+                            }`}
+                          >
+                            {eq.trend}
+                          </span>
+                        </div>
+                        <p className="mb-2 text-xs text-[#5a7065]">{eq.description}</p>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[10px] text-[#9aaba4]">Likelihood</span>
+                          <div
+                            className="flex-1 overflow-hidden rounded-full bg-[#e8dfd0]"
+                            style={{ height: "5px" }}
+                          >
+                            <div
+                              className="h-full rounded-full bg-[#0f766e] transition-all"
+                              style={{ width: `${Math.round(eq.likelihood * 100)}%` }}
+                            />
+                          </div>
+                          <span className="font-mono text-[10px] text-[#5e7268]">
+                            {Math.round(eq.likelihood * 100)}%
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Behavioral Prediction */}
+                <div className="rounded-2xl border border-[#bdd9d5] bg-[#e8f6f4] px-4 py-4">
+                  <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-[#427269]">
+                    Behavioral Prediction
+                  </p>
+                  <p className="text-sm leading-relaxed text-[#0c3d39]">{gameTheory.prediction}</p>
+                </div>
+              </div>
+            )
+          )}
+        </section>
+
+        {/* ── System Chat ───────────────────────────────────────────────── */}
+        <section className="rounded-3xl border border-[var(--surface-border)] bg-[var(--surface)] p-4 shadow-[0_10px_26px_rgba(53,74,67,0.07)] sm:p-6">
+          <div className="mb-4">
+            <h2 className="text-lg font-semibold text-[#183324]">System Chat</h2>
+            <p className="mt-1 text-sm text-[#5a7065]">
+              Ask anything about the diagram — factors, dynamics, loops, simulation trends, or strategic equilibria. Answers are grounded in the full system context.
+            </p>
+          </div>
+
+          {/* Message history */}
+          <div className="mb-4 max-h-[420px] overflow-y-auto space-y-3 pr-1">
+            {chatMessages.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-[#d8cebe] bg-[#f9f5ec] px-4 py-8 text-center text-sm text-[#61776c]">
+                No messages yet. Ask a question about the system below.
+              </p>
+            ) : (
+              chatMessages.map((msg, i) => (
+                <div
+                  key={i}
+                  className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
+                >
+                  <div
+                    className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                      msg.role === "user"
+                        ? "bg-[#0f766e] text-white"
+                        : "border border-[#e1d8c8] bg-[#fffaf2] text-[#1b3023]"
+                    }`}
+                  >
+                    {msg.content || (
+                      <span className="inline-block h-4 w-4 animate-pulse rounded-full bg-current opacity-40" />
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {chatError && (
+            <p className="mb-3 rounded-xl border border-[#f5c6b0] bg-[#fef0ea] px-3 py-2 text-sm text-[#9b3210]">
+              {chatError}
+            </p>
+          )}
+
+          {/* Input row */}
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && sendChatMessage()}
+              disabled={chatLoading}
+              placeholder="Ask about the system — e.g. 'Which factor is most critical?' or 'Why is this a Prisoner's Dilemma?'"
+              className="flex-1 rounded-xl border border-[#d4cab9] bg-[#fffdfa] px-4 py-2.5 text-sm text-[#223329] outline-none transition focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/20 disabled:opacity-60"
+            />
+            <button
+              type="button"
+              onClick={sendChatMessage}
+              disabled={chatLoading || !chatInput.trim()}
+              className="flex items-center gap-2 rounded-xl bg-[#0f766e] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#0d6660] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {chatLoading ? (
+                <svg
+                  className="h-4 w-4 animate-spin"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                >
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+                </svg>
+              ) : (
+                <svg
+                  className="h-4 w-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <line x1="22" y1="2" x2="11" y2="13" />
+                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
+              )}
+              Send
+            </button>
+          </div>
         </section>
       </main>
     </div>

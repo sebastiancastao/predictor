@@ -1,7 +1,8 @@
 {
   "permissions": {
     "allow": [
-      "Bash(npm install openai)"
+      "Bash(npm install openai)",
+      "Bash(npx tsc --noEmit)"
     ]
   }
 }
